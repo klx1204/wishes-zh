@@ -1,0 +1,78 @@
+name: Build Chinese patch
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: zh-cn
+
+      - name: Find latest upstream tag
+        id: up
+        run: |
+          TAG=$(git ls-remote --tags --refs https://github.com/jmaloney95/Wishes-Game.git 'v*' \
+                | awk -F/ '{print $NF}' | sort -V | tail -1)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if already released
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "zh-${{ steps.up.outputs.tag }}" >/dev/null 2>&1; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Clone upstream, pret and Chinese reference
+        if: steps.check.outputs.skip == '0'
+        run: |
+          git clone --depth 1 --branch "${{ steps.up.outputs.tag }}" \
+            https://github.com/jmaloney95/Wishes-Game.git en
+          git clone --depth 1 https://github.com/pret/pokeemerald.git pret
+          git clone --depth 1 https://github.com/rh-hideout-chinese/pokeemerald-expansion.git zhref
+
+      - name: Build English baseline
+        if: steps.check.outputs.skip == '0'
+        run: |
+          docker run --rm -v "$PWD/en:/work" -w /work devkitpro/devkitarm:latest \
+            bash -c "apt-get update -qq && apt-get install -y -qq libpng-dev && make -j\$(nproc)"
+          cp en/pokeemerald.gba wishes-en.gba
+
+      - name: Apply Chinese text and rebuild
+        if: steps.check.outputs.skip == '0'
+        run: |
+          python3 zh/prepare.py --source en --pret pret --zh zhref
+          rm -rf en/build/emerald en/build/assets
+          docker run --rm -v "$PWD/en:/work" -w /work devkitpro/devkitarm:latest \
+            bash -c "make -j\$(nproc)"
+          cp en/pokeemerald.gba wishes-zh.gba
+
+      - name: Create BPS patch
+        if: steps.check.outputs.skip == '0'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-0
+          chmod +x zh/bin/flips/flips
+          zh/bin/flips/flips --create --bps wishes-en.gba wishes-zh.gba \
+            "wishes-zh-${{ steps.up.outputs.tag }}.bps"
+
+      - name: Publish release
+        if: steps.check.outputs.skip == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "zh-${{ steps.up.outputs.tag }}" \
+            "wishes-zh-${{ steps.up.outputs.tag }}.bps" \
+            --title "Wishes of Tomorrow 中文补丁 ${{ steps.up.outputs.tag }}" \
+            --notes "自动构建。先打官方补丁得到英文版，再打这个中文补丁。"
